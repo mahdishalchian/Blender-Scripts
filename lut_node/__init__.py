@@ -1,12 +1,12 @@
-"""LUT Node: import LUT files as compositor node groups."""
+"""LUT Node: import LUT files as compositor node groups, and bake node groups to .cube."""
 
 bl_info = {
     "name": "LUT Node",
     "author": "Mahdi Shalchian",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (5, 3, 0),
     "location": "Compositor > Add > LUT, or Sidebar > LUT",
-    "description": "Import LUT files (.cube, Hald CLUT) as compositor node groups",
+    "description": "Import LUT files (.cube, Hald CLUT) as compositor node groups and export them as .cube",
     "category": "Compositing",
 }
 
@@ -14,10 +14,10 @@ import os
 
 import bpy
 import numpy as np
-from bpy.props import EnumProperty, StringProperty
-from bpy_extras.io_utils import ImportHelper
+from bpy.props import EnumProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from . import builder, parsers
+from . import builder, export, parsers
 
 FILE_FILTER = ";".join("*" + e for e in sorted(set(parsers.TEXT_PARSERS) | parsers.HALD_EXTENSIONS))
 
@@ -125,6 +125,84 @@ class NODE_OT_lut_import(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+def active_group_node(context):
+    tree = compositor_tree(context)
+    node = tree.nodes.active if tree else None
+    if node is not None and node.select and getattr(node, "node_tree", None) is not None:
+        return node
+    return None
+
+
+class NODE_OT_lut_export(bpy.types.Operator, ExportHelper):
+    """Bake the selected node group into a .cube LUT file"""
+
+    bl_idname = "node.lut_export"
+    bl_label = "Export as .cube"
+
+    filename_ext = ".cube"
+    filter_glob: StringProperty(default="*.cube", options={"HIDDEN"})
+    size: IntProperty(
+        name="LUT Size",
+        description="Grid points per axis: 33 is the usual choice, 65 is finer and larger",
+        default=33, min=4, max=129,
+    )
+    input_space: EnumProperty(
+        name="LUT Input",
+        description="Colour space the exported LUT expects its input in",
+        items=colorspace_items,
+    )
+    output_space: EnumProperty(
+        name="LUT Output",
+        description="Colour space the exported LUT produces",
+        items=colorspace_items,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return active_group_node(context) is not None
+
+    def invoke(self, context, event):
+        node = active_group_node(context)
+        group = node.node_tree
+        # A LUT group exports in the spaces it was imported with, so the file round-trips.
+        inp = group.nodes.get(builder.INPUT_SPACE_NODE) if builder.is_lut_group(group) else None
+        out = group.nodes.get(builder.OUTPUT_SPACE_NODE) if builder.is_lut_group(group) else None
+        default = colorspace_items(None, None)[_default_space()][0]
+        if not self.properties.is_property_set("input_space"):
+            self.input_space = inp.to_color_space if inp else default
+        if not self.properties.is_property_set("output_space"):
+            self.output_space = out.from_color_space if out else default
+        if not self.filepath:
+            name = bpy.path.clean_name(node.label or group.name)
+            folder = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else ""
+            self.filepath = os.path.join(folder, name + self.filename_ext)
+        return ExportHelper.invoke(self, context, event)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "size")
+        col.prop(self, "input_space")
+        col.prop(self, "output_space")
+
+    def execute(self, context):
+        node = active_group_node(context)
+        if node is None:
+            self.report({"ERROR"}, "Select a node group to export")
+            return {"CANCELLED"}
+        linked = [s.name for s in node.inputs[1:] if s.is_linked]
+        if linked:
+            self.report({"WARNING"}, "Linked inputs are baked at their default values: " + ", ".join(linked))
+        try:
+            table = export.bake_group(node.node_tree, self.size, self.input_space, self.output_space,
+                                      export.unlinked_input_values(node))
+            export.write_cube(self.filepath, table, node.label or node.node_tree.name)
+        except (ValueError, RuntimeError, OSError) as e:
+            self.report({"ERROR"}, "Could not export LUT: %s" % e)
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Saved %s" % os.path.basename(self.filepath))
+        return {"FINISHED"}
+
+
 class NODE_PT_lut(bpy.types.Panel):
     bl_label = "LUT"
     bl_space_type = "NODE_EDITOR"
@@ -137,10 +215,17 @@ class NODE_PT_lut(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        layout.operator(NODE_OT_lut_import.bl_idname, icon="IMPORT")
+        row = layout.row(align=True)
+        row.operator(NODE_OT_lut_import.bl_idname, text="Import", icon="IMPORT")
+        row.operator(NODE_OT_lut_export.bl_idname, text="Export", icon="EXPORT")
 
-        node = compositor_tree(context).nodes.active
-        group = getattr(node, "node_tree", None)
+        node = active_group_node(context)
+        if node is None:
+            col = layout.column(align=True)
+            col.label(text="To export, select a node group.", icon="INFO")
+            col.label(text="Ctrl+G groups the selected nodes.")
+            return
+        group = node.node_tree
         if not builder.is_lut_group(group):
             return
 
@@ -165,7 +250,7 @@ def draw_add_menu(self, context):
         self.layout.operator(NODE_OT_lut_import.bl_idname, text="LUT...", icon="COLOR")
 
 
-classes = (NODE_OT_lut_import, NODE_PT_lut)
+classes = (NODE_OT_lut_import, NODE_OT_lut_export, NODE_PT_lut)
 
 
 def register():

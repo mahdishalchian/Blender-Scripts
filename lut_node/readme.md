@@ -1,6 +1,7 @@
 # LUT Node
 
-A Blender 5.3 add-on that imports LUT files as **compositor node groups**.
+A Blender 5.3 add-on that imports LUT files as **compositor node groups**, and
+exports any colour-grading node group as a `.cube` LUT.
 
 The LUT is applied by ordinary compositor nodes, and its table is stored in an
 image packed into the `.blend` file. A file that uses the node renders the same
@@ -17,8 +18,8 @@ More formats (`.3dl`, `.csp`, `.spi1d/.spi3d`, CDL, CLF) are planned.
 
 ## Install
 
-1. Zip the contents of this folder (`__init__.py`, `builder.py`, `parsers.py`,
-   `blender_manifest.toml`).
+1. Zip the contents of this folder (`__init__.py`, `builder.py`, `export.py`,
+   `parsers.py`, `blender_manifest.toml`).
 2. In Blender: **Edit > Preferences > Get Extensions > ⌄ > Install from Disk**, pick the zip.
 
 ## Use
@@ -41,6 +42,28 @@ A creative LUT built for Rec.709 replaces the view transform, so:
 - set **Color Management > View Transform** to **Standard**, and
 - set **LUT Input** to `sRGB` (plain) or `AgX Base sRGB` (AgX tone mapping first,
   then the LUT), and **LUT Output** to `sRGB`.
+
+## Export as .cube
+
+Select a node group in the Compositor and press **Export** in the sidebar's LUT
+tab. To export plain nodes (Curves, Color Balance, Hue/Saturation, …), select them
+and press **Ctrl+G** to group them first.
+
+Options:
+
+- **LUT Size**: grid points per axis. 33 is the usual choice; 65 is finer.
+- **LUT Input / LUT Output**: the colour spaces of the exported file. For a LUT
+  group these default to the spaces it was imported with, so importing and
+  exporting a LUT gives back the same table.
+
+The current values of the group's inputs (such as Strength) are used.
+
+Only colour operations can be stored in a LUT: anything that depends on the pixel's
+own colour is captured, but Blur, Glare, Vignette, masks and other filters that look
+at neighbouring pixels or at the pixel's position cannot be.
+
+Exporting renders a small temporary scene, so the Render Result image afterwards
+shows the bake, not your last render.
 
 ## How it works
 

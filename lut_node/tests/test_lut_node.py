@@ -20,7 +20,7 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from lut_node import builder, parsers  # noqa: E402
+from lut_node import builder, export, parsers  # noqa: E402
 import lut_node  # noqa: E402
 
 TMP = tempfile.mkdtemp(prefix="lut_node_test_")
@@ -359,6 +359,58 @@ def t_save_reload():
     return check("after reload", out[..., :3], ref_apply(lut, src[..., :3]), 2e-5)
 
 
+def t_export_round_trip():
+    """Import -> export at the same size gives the same table back."""
+    reset()
+    table = smooth_random_3d(17)
+    group = builder.build_node_group(parsers.LUT(lut3d=table), "rt", LIN, LIN)
+    counts = (len(bpy.data.scenes), len(bpy.data.images), len(bpy.data.node_groups))
+    baked = export.bake_group(group, 17, LIN, LIN)
+    assert counts == (len(bpy.data.scenes), len(bpy.data.images), len(bpy.data.node_groups)), \
+        "bake left temporary data behind"
+    # Float32 rounding in the UV maths; well below 16-bit precision (1.5e-5).
+    e1 = check("bake", baked, table, 1e-5)
+    path = os.path.join(TMP, "rt.cube")
+    export.write_cube(path, baked, "rt")
+    e2 = check("write + parse", parsers.parse_cube(path).lut3d, baked, 1e-6)
+    return max(e1, e2)
+
+
+def t_export_color_spaces():
+    """A LUT imported with sRGB in/out exports to the same file values."""
+    reset()
+    table = smooth_random_3d(9)
+    group = builder.build_node_group(parsers.LUT(lut3d=table), "rts", "sRGB", "sRGB")
+    return check("sRGB bake", export.bake_group(group, 9, "sRGB", "sRGB"), table, 1e-4)
+
+
+def t_export_user_grade():
+    """A group made from ordinary grading nodes bakes to the expected LUT."""
+    reset()
+    group = bpy.data.node_groups.new("grade", "CompositorNodeTree")
+    group.interface.new_socket("Image", in_out="INPUT", socket_type="NodeSocketColor")
+    group.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    gin = group.nodes.new("NodeGroupInput")
+    exp = group.nodes.new("CompositorNodeExposure")
+    exp.inputs["Exposure"].default_value = 1.0  # doubles every value
+    inv = group.nodes.new("CompositorNodeInvert")
+    gout = group.nodes.new("NodeGroupOutput")
+    group.links.new(gin.outputs[0], exp.inputs["Image"])
+    group.links.new(exp.outputs[0], inv.inputs["Color"])
+    group.links.new(inv.outputs[0], gout.inputs[0])
+    _, grid = export.lattice(9)
+    return check("Exposure + Invert", export.bake_group(group, 9, LIN, LIN), 1 - 2 * grid, 2e-6)
+
+
+def t_export_strength():
+    reset()
+    table = smooth_random_3d(9)
+    group = builder.build_node_group(parsers.LUT(lut3d=table), "st", LIN, LIN)
+    _, grid = export.lattice(9)
+    baked = export.bake_group(group, 9, LIN, LIN, {"Strength": 0.25})
+    return check("Strength 0.25", baked, 0.75 * grid + 0.25 * table, 2e-6)
+
+
 def t_register():
     lut_node.register()
     try:
@@ -369,12 +421,14 @@ def t_register():
         group = bpy.data.node_groups["LUT op"]
         assert builder.is_lut_group(group)
         assert group.nodes[builder.INPUT_SPACE_NODE].to_color_space == "sRGB"
+        assert hasattr(bpy.ops.node, "lut_export")
     finally:
         lut_node.unregister()
 
 
 TESTS = [t_parse_cube, t_identity_3d, t_nonlinear_3d, t_1d, t_shaper_and_domain, t_domain_3d,
-         t_strength, t_color_spaces, t_alpha, t_hald, t_hald_png, t_examples, t_save_reload, t_register]
+         t_strength, t_color_spaces, t_alpha, t_hald, t_hald_png, t_examples, t_save_reload,
+         t_export_round_trip, t_export_color_spaces, t_export_user_grade, t_export_strength, t_register]
 
 
 def main():
