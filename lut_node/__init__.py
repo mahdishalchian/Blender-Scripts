@@ -3,10 +3,10 @@
 bl_info = {
     "name": "LUT Node",
     "author": "Mahdi Shalchian",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (5, 3, 0),
     "location": "Compositor > Add > LUT, or Sidebar > LUT",
-    "description": "Import LUT files (.cube, Hald CLUT) as compositor node groups and export them as .cube",
+    "description": "Import LUT files (.cube, .3dl, .csp, .spi1d/.spi3d, CDL, ...) as compositor node groups and export .cube",
     "category": "Compositing",
 }
 
@@ -14,12 +14,12 @@ import os
 
 import bpy
 import numpy as np
-from bpy.props import EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from . import builder, export, parsers
 
-FILE_FILTER = ";".join("*" + e for e in sorted(set(parsers.TEXT_PARSERS) | parsers.HALD_EXTENSIONS))
+FILE_FILTER = ";".join("*" + e for e in sorted(set(parsers.TEXT_PARSERS) | parsers.IMAGE_EXTENSIONS))
 
 _colorspace_items = []
 
@@ -37,25 +37,29 @@ def _default_space():
     return names.index("sRGB") if "sRGB" in names else 0
 
 
-def load_lut(path):
+def load_luts(path):
+    """Read a LUT file. Returns a list: a CDL collection can hold several corrections."""
     ext = os.path.splitext(path)[1].lower()
     if ext in parsers.TEXT_PARSERS:
         return parsers.parse_text_file(path)
-    if ext in parsers.HALD_EXTENSIONS:
+    if ext in parsers.IMAGE_EXTENSIONS:
         img = bpy.data.images.load(path, check_existing=False)
         try:
             img.colorspace_settings.name = "Non-Color"
             w, h = img.size
             px = np.empty(w * h * 4, dtype=np.float32)
             img.pixels.foreach_get(px)
-            # Blender stores the bottom row first; Hald is read from the top.
+            # Blender stores the bottom row first; LUT images are read from the top.
             px = px.reshape(h, w, 4)[::-1]
         finally:
             bpy.data.images.remove(img)
-        lut = parsers.hald_from_pixels(px)
-        lut.title = os.path.splitext(os.path.basename(path))[0]
-        return lut
+        return [parsers.lut_from_image_pixels(px, os.path.splitext(os.path.basename(path))[0])]
     raise parsers.LUTParseError("Unsupported LUT format: %s" % ext)
+
+
+def load_lut(path):
+    """The first LUT in a file (kept for scripts written against version 0.2)."""
+    return load_luts(path)[0]
 
 
 def compositor_tree(context):
@@ -84,6 +88,12 @@ class NODE_OT_lut_import(bpy.types.Operator, ImportHelper):
         description="Colour space of the LUT's output",
         items=colorspace_items,
     )
+    cdl_clamp: BoolProperty(
+        name="Clamp CDL to 0-1",
+        description="ASC CDL files only. On: clamp as the ASC v1.2 spec says (for display-referred "
+                    "images). Off: leave values outside 0-1 alone, as OpenColorIO does (keeps highlights)",
+        default=False,
+    )
 
     def invoke(self, context, event):
         # Dynamic enums cannot have a static default, so pick sRGB here.
@@ -97,31 +107,44 @@ class NODE_OT_lut_import(bpy.types.Operator, ImportHelper):
         col = self.layout.column()
         col.prop(self, "input_space")
         col.prop(self, "output_space")
+        if os.path.splitext(self.filepath)[1].lower() in (".cc", ".ccc", ".cdl"):
+            col.prop(self, "cdl_clamp")
 
     def execute(self, context):
         try:
-            lut = load_lut(self.filepath)
+            luts = load_luts(self.filepath)
         except (parsers.LUTParseError, OSError, RuntimeError, ValueError) as e:
             self.report({"ERROR"}, "Could not read LUT: %s" % e)
             return {"CANCELLED"}
 
-        name = "LUT " + os.path.splitext(os.path.basename(self.filepath))[0]
-        group = builder.build_node_group(lut, name, self.input_space, self.output_space)
-        group["lut_source"] = self.filepath
+        base = os.path.splitext(os.path.basename(self.filepath))[0]
+        groups = []
+        for lut in luts:
+            for stage in lut.stages:
+                if isinstance(stage, parsers.StageCDL):
+                    stage.clamp = self.cdl_clamp
+            name = "LUT " + (lut.title if len(luts) > 1 else base)
+            group = builder.build_node_group(lut, name, self.input_space, self.output_space)
+            group["lut_source"] = self.filepath
+            groups.append((lut, group))
 
         tree = compositor_tree(context)
         if tree is None:
-            self.report({"INFO"}, "Created node group '%s'" % group.name)
+            self.report({"INFO"}, "Created %s" % ", ".join("'%s'" % g.name for _, g in groups))
             return {"FINISHED"}
 
         for n in tree.nodes:
             n.select = False
-        node = tree.nodes.new("CompositorNodeGroup")
-        node.node_tree = group
-        node.label = lut.title or name
-        node.location = context.space_data.cursor_location
-        node.select = True
-        tree.nodes.active = node
+        x, y = context.space_data.cursor_location
+        for i, (lut, group) in enumerate(groups):
+            node = tree.nodes.new("CompositorNodeGroup")
+            node.node_tree = group
+            node.label = lut.title or group.name
+            node.location = (x, y - 160 * i)
+            node.select = True
+            tree.nodes.active = node
+        if len(groups) > 1:
+            self.report({"INFO"}, "The file holds %d corrections; added one node each" % len(groups))
         return {"FINISHED"}
 
 
