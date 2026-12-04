@@ -1,0 +1,11 @@
+# Invert: every channel becomes 1 - value (a photo negative).
+TITLE "Invert"
+LUT_3D_SIZE 2
+1 1 1
+0 1 1
+1 0 1
+0 0 1
+1 1 0
+0 1 0
+1 0 0
+0 0 0
