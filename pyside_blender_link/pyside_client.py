@@ -7,6 +7,8 @@ Run with a normal Python that has PySide6 installed:
 
 First run blender_server.py inside Blender. Moving a slider sends the
 value to Blender immediately and the object updates in the viewport.
+Blender sends back a live RGB/luminance histogram of the 3D viewport,
+which is drawn at the bottom of the window.
 """
 
 import json
@@ -14,9 +16,11 @@ import math
 import sys
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -60,6 +64,56 @@ class LinkedSlider(QWidget):
         self.window.send(self.prop, self.index, self.to_blender(value))
 
 
+class HistogramWidget(QWidget):
+    """Draws R, G, B and luminance histograms (256 bins each)."""
+
+    CHANNELS = (
+        ("l", QColor(220, 220, 220, 70)),
+        ("r", QColor(255, 60, 60, 150)),
+        ("g", QColor(60, 230, 60, 150)),
+        ("b", QColor(70, 120, 255, 150)),
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.data = None
+        self.log_scale = True
+        self.setMinimumHeight(180)
+
+    def set_data(self, data):
+        self.data = data
+        self.update()
+
+    def set_log_scale(self, enabled):
+        self.log_scale = bool(enabled)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(28, 28, 28))
+        w, h = self.width(), self.height()
+
+        if not self.data:
+            p.setPen(QColor(140, 140, 140))
+            p.drawText(self.rect(), Qt.AlignCenter, "waiting for Blender viewport…")
+            return
+
+        f = math.log1p if self.log_scale else float
+        values = {k: [f(v) for v in self.data[k]] for k, _ in self.CHANNELS}
+        peak = max(max(v) for v in values.values()) or 1.0
+
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setCompositionMode(QPainter.CompositionMode_Plus)  # additive like Photoshop
+        for key, color in self.CHANNELS:
+            path = QPainterPath()
+            path.moveTo(0, h)
+            for i, v in enumerate(values[key]):
+                path.lineTo(i * (w - 1) / 255.0, h - v / peak * (h - 4))
+            path.lineTo(w - 1, h)
+            path.closeSubpath()
+            p.fillPath(path, color)
+
+
 class Window(QWidget):
     def __init__(self):
         super().__init__()
@@ -67,6 +121,8 @@ class Window(QWidget):
 
         self.socket = QTcpSocket(self)
         self.socket.stateChanged.connect(self._state_changed)
+        self.socket.readyRead.connect(self._on_ready_read)
+        self.rx = b""
 
         self.obj_name = QLineEdit("Cube")
         self.status = QLabel("disconnected")
@@ -90,14 +146,27 @@ class Window(QWidget):
         top.addWidget(connect_btn)
         top.addWidget(self.status, 1)
 
+        self.histogram = HistogramWidget()
+        self.hist_info = QLabel("")
+        log_box = QCheckBox("Log scale")
+        log_box.setChecked(True)
+        log_box.toggled.connect(self.histogram.set_log_scale)
+        hist_bar = QHBoxLayout()
+        hist_bar.addWidget(QLabel("Viewport histogram"))
+        hist_bar.addWidget(self.hist_info, 1)
+        hist_bar.addWidget(log_box)
+
         lay = QVBoxLayout(self)
         lay.addLayout(top)
         lay.addLayout(form)
+        lay.addLayout(hist_bar)
+        lay.addWidget(self.histogram, 1)
 
         self.connect_to_blender()
 
     def connect_to_blender(self):
         self.socket.abort()
+        self.rx = b""
         self.socket.connectToHost(HOST, PORT)
 
     def _state_changed(self, state):
@@ -108,6 +177,21 @@ class Window(QWidget):
             QAbstractSocket.ConnectedState: f"connected to {HOST}:{PORT}",
         }
         self.status.setText(names.get(state, str(state)))
+
+    def _on_ready_read(self):
+        self.rx += bytes(self.socket.readAll())
+        *lines, self.rx = self.rx.split(b"\n")
+        latest = None
+        for line in lines:
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("type") == "histogram":
+                latest = msg  # only draw the newest one
+        if latest is not None:
+            self.hist_info.setText(f"{latest['width']}×{latest['height']}")
+            self.histogram.set_data(latest)
 
     def send(self, prop, index, value):
         if self.socket.state() != QAbstractSocket.ConnectedState:
@@ -120,6 +204,6 @@ class Window(QWidget):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     w = Window()
-    w.resize(420, 320)
+    w.resize(480, 560)
     w.show()
     sys.exit(app.exec())
