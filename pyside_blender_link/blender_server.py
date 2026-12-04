@@ -12,12 +12,16 @@ Messages from PySide (one JSON object per line):
     {"type": "config", "histogram_source": "camera"}   # "viewport", "render"
 
 Messages to PySide:
-    {"type": "histogram", "source": "camera", "method": "offscreen",
-     "width": 512, "height": 288, "warning": "",
-     "r": [256 ints], "g": [...], "b": [...], "l": [...]}
+    a frame = one JSON header line, followed by exactly "bytes" raw bytes:
+        {"type": "frame", "source": "camera", "method": "offscreen",
+         "width": 512, "height": 288, "source_width": 512, "source_height": 288,
+         "bytes": 442368, "warning": ""}\n<width*height*3 bytes, RGB8, top row first>
+    The image is display-referred (after view transform, look, exposure...),
+    i.e. what you see. PySide computes all scopes (histogram, waveform,
+    vectorscope, ...) from it, so Blender does very little work.
     {"type": "status", "source": "camera", "warning": "Scene has no camera"}
 
-Histogram sources
+Image sources
 -----------------
 "camera" (default) - live: only the scene camera's frame, no overlays,
     gizmos or UI, colour-managed (view transform, look, exposure, gamma,
@@ -39,6 +43,7 @@ Run the script again to restart the server; run stop() to stop it.
 """
 
 import json
+import math
 import os
 import queue
 import select
@@ -55,10 +60,9 @@ HOST = "127.0.0.1"
 PORT = 5005
 TIMER_INTERVAL = 0.01  # seconds (~100 updates/s max)
 
-HISTOGRAM_SOURCE = "camera"  # "camera" or "viewport" (PySide can change it)
-HISTOGRAM_RATE = 15  # histograms per second (max)
-HISTOGRAM_STEP = 2  # use every Nth pixel (1 = all pixels, higher = faster)
-RESOLUTION = 512  # long side of the off-screen render used for the histogram
+HISTOGRAM_SOURCE = "camera"  # "camera", "viewport" or "render" (PySide can change it)
+HISTOGRAM_RATE = 15  # live frames per second (max)
+RESOLUTION = 512  # long side of the image sent to PySide (and of off-screen renders)
 IDLE_REFRESH = 1.0  # re-render at least this often (seconds), e.g. for EEVEE sampling
 RENDER_RESULT_RATE = 5  # Cycles render-result histograms per second (max)
 
@@ -81,20 +85,6 @@ def _main_view3d():
                 if region is not None:
                     best = (window, area, region, area.spaces.active)
     return best
-
-
-def _make_histogram(px):
-    """px: (N, 4) uint8 RGBA -> dict of 256-bin histograms."""
-    px = px[::HISTOGRAM_STEP]
-    r = px[:, 0].astype(np.uint32)
-    g = px[:, 1].astype(np.uint32)
-    b = px[:, 2].astype(np.uint32)
-    luma = (54 * r + 183 * g + 19 * b) >> 8  # Rec.709 weights, integer math
-
-    def hist(channel):
-        return np.bincount(channel, minlength=256)[:256].tolist()
-
-    return {"r": hist(r), "g": hist(g), "b": hist(b), "l": hist(luma)}
 
 
 class PixelReader:
@@ -311,17 +301,29 @@ class LiveLinkServer:
             self._send({"type": "status", "source": self.source, "warning": warning})
 
     def _publish(self, px, w, h, method, warning=""):
+        """px: (w*h, 4) uint8 RGBA, bottom row first (OpenGL / bpy order)."""
         self.last_status = None
-        payload = {
-            "type": "histogram",
+        image = px.reshape(h, w, 4)[::-1, :, :3]  # top row first, drop alpha
+        step = max(1, math.ceil(max(w, h) / RESOLUTION))
+        if step > 1:  # pick pixels (no averaging: keeps clipped values intact)
+            image = image[::step, ::step]
+        image = np.ascontiguousarray(image)
+        data = image.tobytes()
+        header = {
+            "type": "frame",
             "source": self.source,
             "method": method,
-            "width": w,
-            "height": h,
+            "width": image.shape[1],
+            "height": image.shape[0],
+            "source_width": w,
+            "source_height": h,
+            "bytes": len(data),
             "warning": warning,
         }
-        payload.update(_make_histogram(px))
-        self._send(payload)
+        message = (json.dumps(header, separators=(",", ":")) + "\n").encode() + data
+        with self.out_lock:
+            self.out_msg = message
+            self.out_version += 1
 
     @staticmethod
     def _uses_offscreen(scene, space):
