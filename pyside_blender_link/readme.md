@@ -21,19 +21,22 @@
 {"object": "Cube", "prop": "location", "index": 2, "value": 1.5}
 ```
 
-## هیستوگرام زنده (Blender 3.0+)
+## هیستوگرام (Blender 3.0+)
 از منوی **Histogram** در پنجره‌ی PySide منبع را انتخاب کنید:
 
-### Camera (پیش‌فرض، مناسب اصلاح رنگ)
-فقط قاب دوربین صحنه، بدون Overlay و Gizmo و UI، با Color Management کامل (View Transform، Look، Exposure، Gamma، Curves).
-- **Solid / Material Preview / Rendered با EEVEE یا Workbench:** نمای دوربین به صورت off-screen و زنده رندر می‌شود. لازم نیست ویوپورت در نمای دوربین باشد، و Overlayها فقط برای همان رندر off-screen خاموش می‌شوند.
-- **Rendered با Cycles:** API پایتون بلندر به تصویر ویوپورت Cycles دسترسی ندارد. برای همین هیستوگرام از **آخرین رندر F12** (Render Result) گرفته می‌شود. بعد از هر رندر، و به صورت زنده هنگام تغییر تنظیمات Color Management، به‌روز می‌شود (بدون رندر مجدد).
+| منبع | چه چیزی | به‌روزرسانی |
+|---|---|---|
+| **Camera** | فقط قاب دوربین، بدون Overlay و Gizmo، با Color Management | زنده، با Shading ویوپورت (Solid / Material Preview / EEVEE) |
+| **Viewport** | کل ویوپورت همان‌طور که دیده می‌شود (با Overlayها) | زنده |
+| **Render (F12)** | خروجی نهایی رندر، بعد از Compositor، با هر انجینی | بعد از هر رندر، و زنده با تغییر Color Management |
 
-### Viewport
-کل ویوپورت اصلی همان‌طور که دیده می‌شود (با Overlayها). برای Rendered با Cycles در دسترس نیست.
+- **Camera و Viewport** به صورت off-screen رندر می‌شوند، پس لازم نیست ویوپورت در نمای دوربین باشد. Overlayها فقط برای همان رندر off-screen خاموش می‌شوند.
+- **Render (F12)** تصویر Render Result را با Color Management فعلی صحنه می‌خواند. تغییر Exposure، View Transform، Look یا Curves بدون رندر مجدد در هیستوگرام دیده می‌شود. تغییرات صحنه و Compositor بعد از رندر بعدی دیده می‌شوند.
+- **Cycles:** API پایتون بلندر به تصویر ویوپورت Cycles دسترسی ندارد. در حالت Rendered با Cycles از **Render (F12)** استفاده کنید.
 
 ### تنظیمات (`blender_server.py`)
-- `HISTOGRAM_RATE`: حداکثر تعداد به‌روزرسانی در ثانیه
-- `RESOLUTION`: ضلع بزرگ تصویر off-screen برای محاسبه‌ی هیستوگرام
+- `HISTOGRAM_SOURCE`: منبع پیش‌فرض
+- `HISTOGRAM_RATE`: حداکثر تعداد به‌روزرسانی زنده در ثانیه
+- `RENDER_RESULT_RATE`: حداکثر تعداد به‌روزرسانی Render در ثانیه (هنگام تغییر Color Management)
+- `RESOLUTION`: ضلع بزرگ تصویر off-screen
 - `HISTOGRAM_STEP`: نمونه‌برداری پیکسل‌ها (عدد بزرگ‌تر = سریع‌تر)
-- اگر چند ویوپورت باز باشد، تنظیمات Shading بزرگ‌ترین ویوپورت استفاده می‌شود.

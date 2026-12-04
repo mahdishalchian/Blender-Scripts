@@ -8,9 +8,11 @@ Run with a normal Python that has PySide6 installed:
 First run blender_server.py inside Blender. Moving a slider sends the
 value to Blender immediately and the object updates in the viewport.
 Blender sends back a live RGB/luminance histogram, drawn at the bottom
-of the window. Source "Camera" = only the scene camera's frame, without
-overlays or gizmos (for colour correction); "Viewport" = the whole 3D
-viewport as you see it.
+of the window. Sources:
+  "Camera"       - live, only the scene camera's frame, no overlays/gizmos
+  "Viewport"     - live, the whole 3D viewport as you see it
+  "Render (F12)" - the final render output; follows re-renders and
+                   Color Management changes
 """
 
 import json
@@ -157,6 +159,7 @@ class Window(QWidget):
         self.source_box = QComboBox()
         self.source_box.addItem("Camera", "camera")
         self.source_box.addItem("Viewport", "viewport")
+        self.source_box.addItem("Render (F12)", "render")
         self.source_box.currentIndexChanged.connect(self._send_config)
         log_box = QCheckBox("Log scale")
         log_box.setChecked(True)

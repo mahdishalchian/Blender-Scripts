@@ -9,7 +9,7 @@ bpy.app.timers, so bpy is never touched from another thread.
 Messages from PySide (one JSON object per line):
     {"object": "Cube", "prop": "location", "index": 2, "value": 1.5}
     {"object": "Cube", "prop": "hide_viewport", "value": true}
-    {"type": "config", "histogram_source": "camera"}   # or "viewport"
+    {"type": "config", "histogram_source": "camera"}   # "viewport", "render"
 
 Messages to PySide:
     {"type": "histogram", "source": "camera", "method": "offscreen",
@@ -19,19 +19,21 @@ Messages to PySide:
 
 Histogram sources
 -----------------
-"camera" (default) - only the scene camera's frame: no overlays, gizmos or
-    UI, colour-managed (view transform, look, exposure, gamma, curves).
-      * Solid / Material Preview / Rendered with EEVEE or Workbench:
-        the camera view is rendered off-screen with the main 3D viewport's
-        shading, live (method "offscreen"). The viewport itself can show
-        anything; overlays are hidden only for that off-screen draw.
-      * Rendered with Cycles (or another external engine): Blender's Python
-        API cannot read Cycles' viewport image, so the histogram is taken
-        from the last F12 render (method "render_result"). It updates after
-        every render and live while Color Management settings change.
-"viewport" - the main 3D viewport as you see it (overlays included),
-    rendered off-screen from the viewport's own view. Not available for
-    Cycles' Rendered shading, for the same reason as above.
+"camera" (default) - live: only the scene camera's frame, no overlays,
+    gizmos or UI, colour-managed (view transform, look, exposure, gamma,
+    curves), using the main 3D viewport's shading (Solid / Material
+    Preview / Rendered with EEVEE or Workbench). Rendered off-screen, so
+    the viewport itself can show anything; overlays are hidden only for
+    that off-screen draw.
+"viewport" - live: the main 3D viewport as you see it (overlays included),
+    rendered off-screen from the viewport's own view.
+"render" - the final F12 output (Render Result, after compositing), for any
+    engine. Updates after every render, and live while Color Management
+    settings (exposure, view transform, look, curves...) change.
+
+Blender's Python API cannot read Cycles' viewport image, so "camera" and
+"viewport" are not available for Rendered shading with Cycles: use
+"render" (or Material Preview) there.
 
 Run the script again to restart the server; run stop() to stop it.
 """
@@ -274,7 +276,7 @@ class LiveLinkServer:
     def _apply(self, msg):
         if msg.get("type") == "config":
             source = msg.get("histogram_source")
-            if source in ("camera", "viewport"):
+            if source in ("camera", "viewport", "render"):
                 self.source = source
                 self.dirty = True
                 self.signature = None
@@ -326,6 +328,11 @@ class LiveLinkServer:
         return space.shading.type != "RENDERED" or scene.render.engine in OFFSCREEN_ENGINES
 
     def _histogram_tick(self):
+        if self.source == "render":
+            wm = bpy.context.window_manager
+            scene = wm.windows[0].scene if wm and wm.windows else bpy.context.scene
+            self._render_result_tick(scene)
+            return
         view = _main_view3d()
         if view is None:
             self._status("No 3D viewport open")
@@ -337,12 +344,10 @@ class LiveLinkServer:
             return
         if self._uses_offscreen(scene, space):
             self._offscreen_tick(window, region, space)
-        elif self.source == "camera":
-            self._render_result_tick(scene)
         else:
             self._status(
-                "Cycles' viewport image can't be read from Python. Use the Camera "
-                "source (shows the F12 render) or Material Preview / EEVEE."
+                "Cycles' viewport image can't be read from Python: switch the "
+                "histogram to Render (F12 output) or use Material Preview."
             )
 
     # ---------- live off-screen render (Solid / Material / EEVEE / Workbench) ----------
@@ -422,7 +427,7 @@ class LiveLinkServer:
             px = self.reader.read(0, 0, w, h)
         self._publish(px, w, h, "offscreen")
 
-    # ---------- Cycles: last F12 render, with current colour management ----------
+    # ---------- final F12 output (Render Result), current colour management ----------
     @staticmethod
     def _color_management_signature(scene):
         vs, ds = scene.view_settings, scene.display_settings
@@ -446,7 +451,7 @@ class LiveLinkServer:
 
         result = bpy.data.images.get("Render Result")
         if result is None:
-            self._status("Cycles: render once (F12), the histogram follows the render result")
+            self._status("No render yet: press F12")
             self.cm_signature = cm
             return
         self.last_hist = now
@@ -468,7 +473,7 @@ class LiveLinkServer:
                 settings.color_management = "FOLLOW_SCENE"
             result.save_render(self.temp_png, scene=scene)
         except RuntimeError:
-            self._status("Cycles: render once (F12), the histogram follows the render result")
+            self._status("No render yet: press F12")
             return
         finally:
             for k, v in saved.items():
@@ -482,9 +487,7 @@ class LiveLinkServer:
         finally:
             bpy.data.images.remove(image)
         px = (pixels * 255.0 + 0.5).astype(np.uint8).reshape(-1, 4)
-        self._publish(px, w, h, "render_result",
-                      "Cycles: showing the last F12 render (updates on re-render "
-                      "and Color Management changes)")
+        self._publish(px, w, h, "render_result")
 
 
 def start():
