@@ -7,8 +7,10 @@ Run with a normal Python that has PySide6 installed:
 
 First run blender_server.py inside Blender. Moving a slider sends the
 value to Blender immediately and the object updates in the viewport.
-Blender sends back a live RGB/luminance histogram of the 3D viewport,
-which is drawn at the bottom of the window.
+Blender sends back a live RGB/luminance histogram, drawn at the bottom
+of the window. Source "Camera" = only the scene camera's frame, without
+overlays or gizmos (for colour correction); "Viewport" = the whole 3D
+viewport as you see it.
 """
 
 import json
@@ -21,6 +23,7 @@ from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -95,7 +98,7 @@ class HistogramWidget(QWidget):
 
         if not self.data:
             p.setPen(QColor(140, 140, 140))
-            p.drawText(self.rect(), Qt.AlignCenter, "waiting for Blender viewport…")
+            p.drawText(self.rect(), Qt.AlignCenter, "waiting for Blender…")
             return
 
         f = math.log1p if self.log_scale else float
@@ -148,11 +151,19 @@ class Window(QWidget):
 
         self.histogram = HistogramWidget()
         self.hist_info = QLabel("")
+        self.hist_warning = QLabel("")
+        self.hist_warning.setStyleSheet("color: #e0a030;")
+        self.hist_warning.setWordWrap(True)
+        self.source_box = QComboBox()
+        self.source_box.addItem("Camera", "camera")
+        self.source_box.addItem("Viewport", "viewport")
+        self.source_box.currentIndexChanged.connect(self._send_config)
         log_box = QCheckBox("Log scale")
         log_box.setChecked(True)
         log_box.toggled.connect(self.histogram.set_log_scale)
         hist_bar = QHBoxLayout()
-        hist_bar.addWidget(QLabel("Viewport histogram"))
+        hist_bar.addWidget(QLabel("Histogram"))
+        hist_bar.addWidget(self.source_box)
         hist_bar.addWidget(self.hist_info, 1)
         hist_bar.addWidget(log_box)
 
@@ -160,6 +171,7 @@ class Window(QWidget):
         lay.addLayout(top)
         lay.addLayout(form)
         lay.addLayout(hist_bar)
+        lay.addWidget(self.hist_warning)
         lay.addWidget(self.histogram, 1)
 
         self.connect_to_blender()
@@ -169,6 +181,9 @@ class Window(QWidget):
         self.rx = b""
         self.socket.connectToHost(HOST, PORT)
 
+    def _send_config(self):
+        self._write({"type": "config", "histogram_source": self.source_box.currentData()})
+
     def _state_changed(self, state):
         names = {
             QAbstractSocket.UnconnectedState: "disconnected",
@@ -177,6 +192,8 @@ class Window(QWidget):
             QAbstractSocket.ConnectedState: f"connected to {HOST}:{PORT}",
         }
         self.status.setText(names.get(state, str(state)))
+        if state == QAbstractSocket.ConnectedState:
+            self._send_config()  # tell Blender which histogram we want
 
     def _on_ready_read(self):
         self.rx += bytes(self.socket.readAll())
@@ -187,16 +204,28 @@ class Window(QWidget):
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if msg.get("type") == "histogram":
-                latest = msg  # only draw the newest one
-        if latest is not None:
-            self.hist_info.setText(f"{latest['width']}×{latest['height']}")
+            if msg.get("type") in ("histogram", "status"):
+                latest = msg  # only handle the newest one
+        if latest is None:
+            return
+        if latest.get("source") != self.source_box.currentData():
+            return  # stale message from before the source was switched
+        self.hist_warning.setText(latest.get("warning", ""))
+        if latest["type"] == "histogram":
+            self.hist_info.setText(f"{latest['width']}×{latest['height']}  ({latest['method']})")
             self.histogram.set_data(latest)
+        else:
+            self.hist_info.setText("")
+            self.histogram.set_data(None)
 
     def send(self, prop, index, value):
         if self.socket.state() != QAbstractSocket.ConnectedState:
             return
-        msg = {"object": self.obj_name.text(), "prop": prop, "index": index, "value": value}
+        self._write({"object": self.obj_name.text(), "prop": prop, "index": index, "value": value})
+
+    def _write(self, msg):
+        if self.socket.state() != QAbstractSocket.ConnectedState:
+            return
         self.socket.write((json.dumps(msg) + "\n").encode())
         self.socket.flush()
 

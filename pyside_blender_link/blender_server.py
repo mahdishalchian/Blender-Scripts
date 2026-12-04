@@ -1,30 +1,47 @@
 """
 Blender side of the PySide <-> Blender live link.
 
-Run this inside Blender (Text Editor -> Run Script).
+Run this inside Blender (Text Editor -> Run Script). Blender 3.0+.
 It opens a small TCP server on 127.0.0.1:5005 in a background thread.
 Incoming messages are queued and applied on Blender's main thread via
 bpy.app.timers, so bpy is never touched from another thread.
 
-Message format (one JSON object per line):
+Messages from PySide (one JSON object per line):
     {"object": "Cube", "prop": "location", "index": 2, "value": 1.5}
-    {"object": "Cube", "prop": "rotation_euler", "index": 2, "value": 0.78}
     {"object": "Cube", "prop": "hide_viewport", "value": true}
+    {"type": "config", "histogram_source": "camera"}   # or "viewport"
 
-It also sends a live histogram of the main 3D viewport back to every
-connected client (Blender 3.0+):
-    {"type": "histogram", "width": 1280, "height": 720,
+Messages to PySide:
+    {"type": "histogram", "source": "camera", "method": "offscreen",
+     "width": 512, "height": 288, "warning": "",
      "r": [256 ints], "g": [...], "b": [...], "l": [...]}
-The histogram is computed in a POST_PIXEL draw handler, so it updates
-whenever the viewport redraws (throttled to HISTOGRAM_RATE per second).
+    {"type": "status", "source": "camera", "warning": "Scene has no camera"}
+
+Histogram sources
+-----------------
+"camera" (default) - only the scene camera's frame: no overlays, gizmos or
+    UI, colour-managed (view transform, look, exposure, gamma, curves).
+      * Solid / Material Preview / Rendered with EEVEE or Workbench:
+        the camera view is rendered off-screen with the main 3D viewport's
+        shading, live (method "offscreen"). The viewport itself can show
+        anything; overlays are hidden only for that off-screen draw.
+      * Rendered with Cycles (or another external engine): Blender's Python
+        API cannot read Cycles' viewport image, so the histogram is taken
+        from the last F12 render (method "render_result"). It updates after
+        every render and live while Color Management settings change.
+"viewport" - the main 3D viewport as you see it (overlays included),
+    rendered off-screen from the viewport's own view. Not available for
+    Cycles' Rendered shading, for the same reason as above.
 
 Run the script again to restart the server; run stop() to stop it.
 """
 
 import json
+import os
 import queue
 import select
 import socket
+import tempfile
 import threading
 import time
 
@@ -35,10 +52,69 @@ import numpy as np
 HOST = "127.0.0.1"
 PORT = 5005
 TIMER_INTERVAL = 0.01  # seconds (~100 updates/s max)
+
+HISTOGRAM_SOURCE = "camera"  # "camera" or "viewport" (PySide can change it)
 HISTOGRAM_RATE = 15  # histograms per second (max)
 HISTOGRAM_STEP = 2  # use every Nth pixel (1 = all pixels, higher = faster)
+RESOLUTION = 512  # long side of the off-screen render used for the histogram
+IDLE_REFRESH = 1.0  # re-render at least this often (seconds), e.g. for EEVEE sampling
+RENDER_RESULT_RATE = 5  # Cycles render-result histograms per second (max)
+
+# Engines that can be drawn off-screen in "Rendered" shading.
+OFFSCREEN_ENGINES = {"BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_WORKBENCH"}
 
 _KEY = "_pyside_live_link"
+
+
+def _main_view3d():
+    """(window, area, region, space) of the largest 3D viewport, or None."""
+    best = None
+    wm = bpy.context.window_manager
+    for window in wm.windows if wm else ():
+        for area in window.screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            if best is None or area.width * area.height > best[1].width * best[1].height:
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if region is not None:
+                    best = (window, area, region, area.spaces.active)
+    return best
+
+
+def _make_histogram(px):
+    """px: (N, 4) uint8 RGBA -> dict of 256-bin histograms."""
+    px = px[::HISTOGRAM_STEP]
+    r = px[:, 0].astype(np.uint32)
+    g = px[:, 1].astype(np.uint32)
+    b = px[:, 2].astype(np.uint32)
+    luma = (54 * r + 183 * g + 19 * b) >> 8  # Rec.709 weights, integer math
+
+    def hist(channel):
+        return np.bincount(channel, minlength=256)[:256].tolist()
+
+    return {"r": hist(r), "g": hist(g), "b": hist(b), "l": hist(luma)}
+
+
+class PixelReader:
+    """Reads RGBA8 pixels of the active framebuffer into a numpy array."""
+
+    def __init__(self):
+        self.buf = None
+        self.size = 0
+
+    def read(self, x, y, w, h):
+        n = w * h * 4
+        if self.size != n:
+            # 1-D buffer: numpy can view it directly (multi-dim ones it can't)
+            self.buf = gpu.types.Buffer("UBYTE", n)
+            self.size = n
+        fb = gpu.state.active_framebuffer_get()
+        fb.read_color(x, y, w, h, 4, 0, "UBYTE", data=self.buf)
+        try:
+            arr = np.frombuffer(self.buf, dtype=np.uint8)
+        except (TypeError, BufferError):
+            arr = np.array(self.buf.to_list(), dtype=np.uint8)
+        return arr.reshape(-1, 4)
 
 
 class LiveLinkServer:
@@ -49,17 +125,23 @@ class LiveLinkServer:
         self.running = False
         self.sock = None
         self.thread = None
-        # outgoing data (latest histogram), shared with the client threads
+        # outgoing data (latest histogram/status), shared with client threads
         self.out_lock = threading.Lock()
         self.out_msg = None
         self.out_version = 0
-        # viewport capture
-        self.draw_handle = None
-        self._last_hist = 0.0
-        self._pixels = None
-        self._pixels_shape = None
+        # histogram state (main thread only)
+        self.source = HISTOGRAM_SOURCE
+        self.reader = PixelReader()
+        self.offscreen = None
+        self.dirty = True  # scene changed -> re-render
+        self.signature = None  # view/shading settings of the last render
+        self.render_done = False  # an F12 render finished
+        self.cm_signature = None  # colour management of the last render result
+        self.last_hist = 0.0
+        self.last_status = None
+        self.temp_png = os.path.join(tempfile.gettempdir(), f"livelink_hist_{os.getpid()}.png")
 
-    # ---------- network thread (no bpy here!) ----------
+    # ================= network threads (no bpy here!) =================
     def start(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -69,10 +151,11 @@ class LiveLinkServer:
         self.running = True
         self.thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.thread.start()
-        bpy.app.timers.register(self._apply_pending, persistent=True)
-        self.draw_handle = bpy.types.SpaceView3D.draw_handler_add(
-            self._on_viewport_draw, (), "WINDOW", "POST_PIXEL"
-        )
+
+        bpy.app.timers.register(self._tick, persistent=True)
+        bpy.app.handlers.depsgraph_update_post.append(self._mark_dirty)
+        bpy.app.handlers.frame_change_post.append(self._mark_dirty)
+        bpy.app.handlers.render_complete.append(self._mark_rendered)
         print(f"[LiveLink] listening on {self.host}:{self.port}")
 
     def _accept_loop(self):
@@ -91,7 +174,7 @@ class LiveLinkServer:
         sent_version = 0
         with conn:
             while self.running:
-                # incoming: property updates from PySide
+                # incoming: property updates / config from PySide
                 try:
                     readable, _, _ = select.select([conn], [], [], 0.02)
                 except (OSError, ValueError):
@@ -112,7 +195,7 @@ class LiveLinkServer:
                             except json.JSONDecodeError as e:
                                 print(f"[LiveLink] bad message: {e}")
 
-                # outgoing: newest histogram, if it changed since last send
+                # outgoing: newest histogram/status, if it changed
                 with self.out_lock:
                     version, msg = self.out_version, self.out_msg
                 if msg is not None and version != sent_version:
@@ -123,6 +206,12 @@ class LiveLinkServer:
                     sent_version = version
         print("[LiveLink] client disconnected")
 
+    def _send(self, payload):
+        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+        with self.out_lock:
+            self.out_msg = data
+            self.out_version += 1
+
     def stop(self):
         self.running = False
         if self.sock:
@@ -130,28 +219,42 @@ class LiveLinkServer:
                 self.sock.close()
             except OSError:
                 pass
-        if bpy.app.timers.is_registered(self._apply_pending):
-            bpy.app.timers.unregister(self._apply_pending)
-        if self.draw_handle is not None:
-            bpy.types.SpaceView3D.draw_handler_remove(self.draw_handle, "WINDOW")
-            self.draw_handle = None
+        if bpy.app.timers.is_registered(self._tick):
+            bpy.app.timers.unregister(self._tick)
+        for handlers, func in (
+            (bpy.app.handlers.depsgraph_update_post, self._mark_dirty),
+            (bpy.app.handlers.frame_change_post, self._mark_dirty),
+            (bpy.app.handlers.render_complete, self._mark_rendered),
+        ):
+            if func in handlers:
+                handlers.remove(func)
+        if self.offscreen is not None:
+            self.offscreen.free()
+            self.offscreen = None
+        if os.path.exists(self.temp_png):
+            os.remove(self.temp_png)
         print("[LiveLink] stopped")
 
-    # ---------- main thread (safe to use bpy) ----------
-    def _apply_pending(self):
+    # ================= main thread (safe to use bpy) =================
+    def _mark_dirty(self, *_args):
+        self.dirty = True
+
+    def _mark_rendered(self, *_args):
+        self.render_done = True  # may run off the main thread: only set a flag
+
+    def _tick(self):
         if not self.running:
             return None  # unregister timer
 
-        # Drain queue, keep only the latest value per (object, prop, index)
+        # 1) apply incoming messages, keeping only the latest per target
         latest = {}
         while True:
             try:
                 msg = self.queue.get_nowait()
             except queue.Empty:
                 break
-            key = (msg.get("object"), msg.get("prop"), msg.get("index"))
+            key = (msg.get("type"), msg.get("object"), msg.get("prop"), msg.get("index"))
             latest[key] = msg
-
         if latest:
             for msg in latest.values():
                 try:
@@ -160,10 +263,24 @@ class LiveLinkServer:
                     print(f"[LiveLink] failed to apply {msg}: {e}")
             self._redraw()
 
+        # 2) histogram
+        try:
+            self._histogram_tick()
+        except Exception as e:
+            self._status(f"histogram failed: {e}")
+
         return TIMER_INTERVAL
 
-    @staticmethod
-    def _apply(msg):
+    def _apply(self, msg):
+        if msg.get("type") == "config":
+            source = msg.get("histogram_source")
+            if source in ("camera", "viewport"):
+                self.source = source
+                self.dirty = True
+                self.signature = None
+                self.cm_signature = None
+                self.last_status = None
+            return
         obj = bpy.data.objects.get(msg["object"])
         if obj is None:
             return
@@ -185,69 +302,189 @@ class LiveLinkServer:
                 if area.type == "VIEW_3D":
                     area.tag_redraw()
 
+    def _status(self, warning):
+        """Send a 'no histogram' status, but only when it changes."""
+        if warning != self.last_status:
+            self.last_status = warning
+            self._send({"type": "status", "source": self.source, "warning": warning})
 
-    # ---------- viewport histogram (draw handler, main thread) ----------
-    def _on_viewport_draw(self):
-        if not self.running:
-            return
-        now = time.perf_counter()
-        if now - self._last_hist < 1.0 / HISTOGRAM_RATE:
-            return
-        context = bpy.context
-        area, region = context.area, context.region
-        if area is None or region is None or area != self._main_view3d(context):
-            return
-        self._last_hist = now
-        try:
-            self._publish_histogram(region.width, region.height)
-        except Exception as e:
-            print(f"[LiveLink] histogram failed: {e}")
-
-    @staticmethod
-    def _main_view3d(context):
-        """The largest 3D viewport on screen is the one we analyse."""
-        screen = context.screen
-        if screen is None:
-            return None
-        areas = [a for a in screen.areas if a.type == "VIEW_3D"]
-        return max(areas, key=lambda a: a.width * a.height, default=None)
-
-    def _read_viewport_pixels(self, w, h):
-        shape = (h, w, 4)
-        if self._pixels_shape != shape:
-            self._pixels = gpu.types.Buffer("UBYTE", shape)
-            self._pixels_shape = shape
-        fb = gpu.state.active_framebuffer_get()
-        fb.read_color(0, 0, w, h, 4, 0, "UBYTE", data=self._pixels)
-        try:
-            arr = np.frombuffer(self._pixels, dtype=np.uint8)
-        except TypeError:  # very old builds without buffer protocol
-            arr = np.array(self._pixels.to_list(), dtype=np.uint8)
-        return arr.reshape(-1, 4)
-
-    def _publish_histogram(self, w, h):
-        px = self._read_viewport_pixels(w, h)[::HISTOGRAM_STEP]
-        r = px[:, 0].astype(np.uint32)
-        g = px[:, 1].astype(np.uint32)
-        b = px[:, 2].astype(np.uint32)
-        luma = (54 * r + 183 * g + 19 * b) >> 8  # Rec.709 weights, integer math
-
-        def hist(channel):
-            return np.bincount(channel, minlength=256)[:256].tolist()
-
-        msg = {
+    def _publish(self, px, w, h, method, warning=""):
+        self.last_status = None
+        payload = {
             "type": "histogram",
+            "source": self.source,
+            "method": method,
             "width": w,
             "height": h,
-            "r": hist(r),
-            "g": hist(g),
-            "b": hist(b),
-            "l": hist(luma),
+            "warning": warning,
         }
-        data = (json.dumps(msg, separators=(",", ":")) + "\n").encode()
-        with self.out_lock:
-            self.out_msg = data
-            self.out_version += 1
+        payload.update(_make_histogram(px))
+        self._send(payload)
+
+    @staticmethod
+    def _uses_offscreen(scene, space):
+        return space.shading.type != "RENDERED" or scene.render.engine in OFFSCREEN_ENGINES
+
+    def _histogram_tick(self):
+        view = _main_view3d()
+        if view is None:
+            self._status("No 3D viewport open")
+            return
+        window, _area, region, space = view
+        scene = window.scene
+        if self.source == "camera" and scene.camera is None:
+            self._status("Scene has no camera")
+            return
+        if self._uses_offscreen(scene, space):
+            self._offscreen_tick(window, region, space)
+        elif self.source == "camera":
+            self._render_result_tick(scene)
+        else:
+            self._status(
+                "Cycles' viewport image can't be read from Python. Use the Camera "
+                "source (shows the F12 render) or Material Preview / EEVEE."
+            )
+
+    # ---------- live off-screen render (Solid / Material / EEVEE / Workbench) ----------
+    def _offscreen_tick(self, window, region, space):
+        scene, view_layer = window.scene, window.view_layer
+        render, shading = scene.render, space.shading
+        camera = scene.camera
+        rv3d = space.region_3d
+
+        signature = (
+            self.source, render.engine, shading.type, shading.studio_light,
+            shading.use_scene_lights, shading.use_scene_world,
+            shading.use_scene_lights_render, shading.use_scene_world_render,
+            shading.studiolight_intensity, shading.studiolight_rotate_z,
+            shading.light, shading.color_type, space.overlay.show_overlays,
+        )
+        if self.source == "camera":
+            signature += (camera.name, render.resolution_x, render.resolution_y,
+                          render.pixel_aspect_x, render.pixel_aspect_y)
+        else:  # viewport: navigating changes the view, not the scene
+            signature += (region.width, region.height,
+                          tuple(map(tuple, rv3d.view_matrix)),
+                          tuple(map(tuple, rv3d.window_matrix)))
+
+        now = time.perf_counter()
+        if signature != self.signature:
+            self.signature = signature
+            self.dirty = True
+        if not self.dirty and now - self.last_hist < IDLE_REFRESH:
+            return
+        if now - self.last_hist < 1.0 / HISTOGRAM_RATE:
+            return
+        self.dirty = False
+        self.last_hist = now
+
+        if self.source == "camera":
+            aspect = (render.resolution_x * render.pixel_aspect_x) / (
+                render.resolution_y * render.pixel_aspect_y
+            )
+            view_matrix = camera.matrix_world.inverted()
+            projection = camera.calc_matrix_camera(
+                view_layer.depsgraph,
+                x=render.resolution_x,
+                y=render.resolution_y,
+                scale_x=render.pixel_aspect_x,
+                scale_y=render.pixel_aspect_y,
+            )
+        else:
+            aspect = region.width / max(1, region.height)
+            view_matrix = rv3d.view_matrix.copy()
+            projection = rv3d.window_matrix.copy()
+
+        if aspect >= 1:
+            w, h = RESOLUTION, max(1, round(RESOLUTION / aspect))
+        else:
+            w, h = max(1, round(RESOLUTION * aspect)), RESOLUTION
+        if self.offscreen is None or (self.offscreen.width, self.offscreen.height) != (w, h):
+            if self.offscreen is not None:
+                self.offscreen.free()
+            self.offscreen = gpu.types.GPUOffScreen(w, h)
+
+        # Off-screen drawing still draws the viewport overlays (grid,
+        # outlines, ...) when they are enabled: hide them for the camera.
+        hide_overlays = self.source == "camera" and space.overlay.show_overlays
+        if hide_overlays:
+            space.overlay.show_overlays = False
+        try:
+            self.offscreen.draw_view3d(
+                scene, view_layer, space, region, view_matrix, projection,
+                do_color_management=True,
+            )
+        finally:
+            if hide_overlays:
+                space.overlay.show_overlays = True
+
+        with self.offscreen.bind():
+            px = self.reader.read(0, 0, w, h)
+        self._publish(px, w, h, "offscreen")
+
+    # ---------- Cycles: last F12 render, with current colour management ----------
+    @staticmethod
+    def _color_management_signature(scene):
+        vs, ds = scene.view_settings, scene.display_settings
+        sig = [ds.display_device, vs.view_transform, vs.look, vs.exposure, vs.gamma,
+               vs.use_curve_mapping]
+        if vs.use_curve_mapping:
+            cm = vs.curve_mapping
+            sig += [tuple(cm.black_level), tuple(cm.white_level)]
+            sig += [tuple(tuple(p.location) for p in c.points) for c in cm.curves]
+        return tuple(sig)
+
+    def _render_result_tick(self, scene):
+        if getattr(bpy.app, "is_job_running", lambda _t: False)("RENDER"):
+            return  # wait until the render has finished
+        now = time.perf_counter()
+        if now - self.last_hist < 1.0 / RENDER_RESULT_RATE:
+            return
+        cm = self._color_management_signature(scene)
+        if not self.render_done and cm == self.cm_signature:
+            return
+
+        result = bpy.data.images.get("Render Result")
+        if result is None:
+            self._status("Cycles: render once (F12), the histogram follows the render result")
+            self.cm_signature = cm
+            return
+        self.last_hist = now
+        self.render_done = False
+        self.cm_signature = cm
+
+        # Save the render with the scene's current colour management as an
+        # 8-bit PNG (= display values), then read it back. The output
+        # format is switched only for this save and restored right after.
+        settings = scene.render.image_settings
+        keys = ("file_format", "color_mode", "color_depth", "compression", "color_management")
+        saved = {k: getattr(settings, k) for k in keys if hasattr(settings, k)}
+        try:
+            settings.file_format = "PNG"
+            settings.color_mode = "RGBA"
+            settings.color_depth = "8"
+            settings.compression = 0
+            if "color_management" in saved:
+                settings.color_management = "FOLLOW_SCENE"
+            result.save_render(self.temp_png, scene=scene)
+        except RuntimeError:
+            self._status("Cycles: render once (F12), the histogram follows the render result")
+            return
+        finally:
+            for k, v in saved.items():
+                setattr(settings, k, v)
+
+        image = bpy.data.images.load(self.temp_png, check_existing=False)
+        try:
+            w, h = image.size
+            pixels = np.empty(w * h * 4, dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+        finally:
+            bpy.data.images.remove(image)
+        px = (pixels * 255.0 + 0.5).astype(np.uint8).reshape(-1, 4)
+        self._publish(px, w, h, "render_result",
+                      "Cycles: showing the last F12 render (updates on re-render "
+                      "and Color Management changes)")
 
 
 def start():
